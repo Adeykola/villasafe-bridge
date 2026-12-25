@@ -8,7 +8,10 @@
 // (CONNECTOR_ID, or one made up and kept next to AUTH_DIR) so VillaSafe can
 // tell them apart, and only takes replies for chats on its own number.
 //
-// It talks only to the whatsapp-connector edge function, with a shared secret.
+// Photos, voice notes and documents go both ways too (media.js).
+//
+// It talks only to the whatsapp-connector edge function, with a shared secret
+// (and, for files, to the one-time storage links that function hands it).
 // It never holds database keys. Its own login lives in AUTH_DIR; keep that
 // folder on persistent storage or you'll have to scan the QR again.
 //
@@ -36,6 +39,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+import { bringIn, contentOf, describe, outgoing, within } from './media.js';
 
 const API = process.env.CONNECTOR_URL;
 const SECRET = process.env.CONNECTOR_SECRET;
@@ -121,8 +125,8 @@ const sentByUs = new Set();
 
 /** The text to show in the inbox for any kind of WhatsApp message. */
 function textOf(message) {
-  if (!message) return null;
-  const m = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message.viewOnceMessageV2?.message || message;
+  const m = contentOf(message);
+  if (!m) return null;
   if (m.protocolMessage || m.reactionMessage || (m.senderKeyDistributionMessage && Object.keys(m).length === 1)) return null;
   if (m.conversation) return m.conversation;
   if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
@@ -147,7 +151,7 @@ function textOf(message) {
 }
 
 function contextOf(message) {
-  const m = message?.ephemeralMessage?.message || message;
+  const m = contentOf(message);
   if (!m) return null;
   for (const value of Object.values(m)) {
     if (value && typeof value === 'object' && value.contextInfo) return value.contextInfo;
@@ -161,6 +165,24 @@ function phoneOf(key) {
     if (jid && jid.endsWith('@s.whatsapp.net')) return jid.split('@')[0].split(':')[0];
   }
   return null;
+}
+
+// Files on their way in from WhatsApp, two at a time so a burst of photos
+// doesn't choke the line. The message itself is already in the inbox.
+const incoming = [];
+let fetching = 0;
+function bringNext() {
+  while (fetching < 2 && incoming.length) {
+    const { msg, upload } = incoming.shift();
+    fetching++;
+    bringIn({ msg, upload, sock, log })
+      .then((result) => call('media', { wa_id: upload.wa_id, ...result }))
+      .catch((e) => log.warn({ err: e.message }, 'could not report a file'))
+      .finally(() => {
+        fetching--;
+        bringNext();
+      });
+  }
 }
 
 const STATUS = { 3: 'delivered', 4: 'read', 5: 'read', 0: 'failed' };
@@ -213,12 +235,15 @@ async function start() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify' && type !== 'append') return;
     const batch = [];
+    const withFile = new Map();
     for (const msg of messages) {
       const jid = msg.key?.remoteJid;
       if (!jid || isJidGroup(jid) || isJidBroadcast(jid) || isJidStatusBroadcast(jid) || isJidNewsletter(jid)) continue;
       if (msg.key.fromMe && sentByUs.has(msg.key.id)) continue;
       const body = textOf(msg.message);
       if (!body) continue;
+      const media = describe(msg.message);
+      if (media) withFile.set(msg.key.id, msg);
       batch.push({
         wa_id: msg.key.id,
         jid,
@@ -228,10 +253,16 @@ async function start() {
         quoted_wa_id: contextOf(msg.message)?.stanzaId || null,
         timestamp: Number(msg.messageTimestamp) || null,
         from_me: !!msg.key.fromMe,
+        media,
       });
     }
     if (batch.length) {
-      await call('inbound', { messages: batch }).catch((e) => log.error({ err: e.message }, 'inbound failed'));
+      const { uploads = [] } = await call('inbound', { messages: batch }).catch((e) => {
+        log.error({ err: e.message }, 'inbound failed');
+        return {};
+      });
+      for (const upload of uploads) if (withFile.has(upload.wa_id)) incoming.push({ msg: withFile.get(upload.wa_id), upload });
+      bringNext();
     }
   });
 
@@ -273,32 +304,43 @@ async function drainOutbox() {
   }
 }
 
+// A file has to come down from VillaSafe and go up to WhatsApp. Shorter than the
+// ten minutes after which VillaSafe takes a reply as lost and hands it out again.
+const SEND_FILE_TIMEOUT_MS = 5 * 60_000;
+
 async function sendQueued() {
-  const { messages = [] } = await call('outbox', { limit: 10 });
-  if (!messages.length) return;
-  const results = [];
-  for (const m of messages) {
-    try {
-      const options = m.quoted_wa_id
-        ? { quoted: { key: { remoteJid: m.jid, id: m.quoted_wa_id, fromMe: !!m.quoted_from_me }, message: { conversation: m.quoted_body || '' } } }
-        : {};
-      await sock.presenceSubscribe(m.jid).catch(() => undefined);
-      await sock.sendPresenceUpdate('composing', m.jid).catch(() => undefined);
-      await pause(600 + Math.min(2500, m.body.length * 25));
-      // Known before it goes, so its echo back from WhatsApp isn't taken for a reply typed on the phone.
-      const messageId = generateMessageIDV2(sock.user?.id);
-      if (sentByUs.size > 5000) sentByUs.clear();
-      sentByUs.add(messageId);
-      const sent = await sock.sendMessage(m.jid, { text: m.body }, { ...options, messageId });
-      await sock.sendPresenceUpdate('paused', m.jid).catch(() => undefined);
-      sentByUs.add(sent.key.id);
-      results.push({ id: m.id, wa_id: sent.key.id, ok: true });
-    } catch (e) {
-      results.push({ id: m.id, ok: false, error: e.message });
-    }
+  // One at a time, each reported as it goes: a slow file mustn't leave the
+  // replies behind it taken but unsent. Ten per round, then back to the timer.
+  for (let i = 0; i < 10 && connected && sock; i++) {
+    const { messages = [] } = await call('outbox', { limit: 1, media: true });
+    if (!messages.length) return;
+    for (const m of messages) await call('sent', { results: [await sendOne(m)] });
     await pause(400 + Math.random() * 600);
   }
-  await call('sent', { results });
+}
+
+async function sendOne(m) {
+  try {
+    const options = m.quoted_wa_id
+      ? { quoted: { key: { remoteJid: m.jid, id: m.quoted_wa_id, fromMe: !!m.quoted_from_me }, message: { conversation: m.quoted_body || '' } } }
+      : {};
+    const content = m.media ? await outgoing(m.media) : { text: m.body };
+    await sock.presenceSubscribe(m.jid).catch(() => undefined);
+    await sock.sendPresenceUpdate(content.ptt ? 'recording' : 'composing', m.jid).catch(() => undefined);
+    await pause(600 + Math.min(2500, (m.media ? m.media.caption || '' : m.body).length * 25));
+    // Known before it goes, so its echo back from WhatsApp isn't taken for a reply typed on the phone.
+    const messageId = generateMessageIDV2(sock.user?.id);
+    if (sentByUs.size > 5000) sentByUs.clear();
+    sentByUs.add(messageId);
+    const sending = sock.sendMessage(m.jid, content, { ...options, messageId });
+    const sent = await (m.media ? within(SEND_FILE_TIMEOUT_MS, sending, 'sending the file') : sending);
+    await sock.sendPresenceUpdate('paused', m.jid).catch(() => undefined);
+    sentByUs.add(sent.key.id);
+    return { id: m.id, wa_id: sent.key.id, ok: true };
+  } catch (e) {
+    log.warn({ err: e.message, id: m.id }, 'could not send a reply');
+    return { id: m.id, ok: false, error: e.message };
+  }
 }
 
 // Every couple of seconds: send queued replies. Every 30s: heartbeat, and

@@ -8,6 +8,8 @@ company phone, and from then on:
   chat marked with the number it came in on;
 - replies the team types in the inbox are sent from the number the chat is on,
   and can quote the message they answer;
+- photos, voice notes and documents work both ways, up to 25 MB each (from
+  version 1.2.0); the files are kept in VillaSafe's private storage;
 - delivered / read ticks come back;
 - replies typed on the phone itself are recorded too, marked "Sent from the
   phone", so the inbox always shows who answered.
@@ -116,6 +118,11 @@ working: they show as "First connector" and serve the number linked then.
 
 ## What it ignores
 
-Groups, status updates, channels and broadcasts. Photos, videos, voice notes
-and documents show in the inbox as a label with their caption (for example
-`[photo] gate receipt`); open the phone to see the file itself.
+Groups, status updates, channels and broadcasts. Videos, stickers, view-once
+messages and files over 25 MB show in the inbox as a label with their caption
+(for example `[video] gate receipt`); open the phone to see them.
+
+## Tests
+
+`npm test` checks the file handling against the WhatsApp library itself
+(encrypting, fetching, making voice notes), without a WhatsApp account.
